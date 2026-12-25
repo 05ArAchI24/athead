@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>athead — Electron-клиент Яндекс Музыки</title>
+  <meta name="description" content="athead — десктопный клиент Яндекс Музыки на Electron, завайбкоженный с DeepSeek ночью." />
+  <style>
+    :root {
+      --bg: #0b0d14;
+      --panel: #131726;
+      --border: rgba(255, 255, 255, 0.1);
+      --text: #f3f5fb;
+      --muted: #9aa2bc;
+      --accent: #7c8cff;
+      --accent-2: #a855f7;
+      --font: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Inter, Arial, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: var(--font);
+      color: var(--text);
+      background:
+        radial-gradient(900px 520px at 15% -5%, rgba(124, 140, 255, 0.2), transparent 60%),
+        radial-gradient(760px 480px at 88% 10%, rgba(168, 85, 247, 0.16), transparent 60%),
+        var(--bg);
+      line-height: 1.55;
+    }
+    a { color: inherit; text-decoration: none; }
+    .container { width: min(1140px, 92vw); margin: 0 auto; }
+
+    header {
+      position: sticky; top: 0; z-index: 30;
+      backdrop-filter: blur(12px);
+      background: rgba(11, 13, 20, 0.78);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav {
+      display: flex; align-items: center; justify-content: space-between; gap: 16px;
+      padding: 14px 0;
+    }
+    .brand { font-weight: 800; font-size: 18px; letter-spacing: -0.02em; }
+    .nav-links { display: flex; gap: 20px; color: var(--muted); font-size: 14px; }
+    .nav-links a:hover { color: var(--text); }
+
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+      padding: 11px 18px; border-radius: 12px; border: 1px solid var(--border);
+      font-weight: 600; font-size: 14px; cursor: pointer;
+    }
+    .btn-primary {
+      background: linear-gradient(135deg, var(--accent), var(--accent-2));
+      border-color: transparent; color: #fff;
+    }
+    .btn-ghost { background: var(--panel); color: var(--text); }
+
+    .hero { padding: 60px 0 32px; text-align: center; }
+    h1 { margin: 0 0 12px; font-size: clamp(36px, 6vw, 62px); line-height: 1.05; letter-spacing: -0.03em; }
+    .hero p { margin: 0 auto 24px; max-width: 64ch; color: var(--muted); font-size: 17px; }
+    .hero-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; }
+    .status { margin-top: 12px; font-size: 13px; color: var(--muted); }
+
+    .gallery { padding: 24px 0 56px; }
+    .tabs { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-bottom: 16px; }
+    .tab {
+      padding: 8px 14px; border-radius: 10px; border: 1px solid var(--border);
+      background: var(--panel); color: var(--muted); font-size: 13px; font-weight: 600; cursor: pointer;
+    }
+    .tab.active { color: #fff; border-color: var(--accent); background: rgba(124, 140, 255, 0.22); }
+
+    .frame {
+      border-radius: 18px; overflow: hidden;
+      border: 1px solid var(--border); background: #0f121d;
+      box-shadow: 0 24px 70px rgba(0, 0, 0, 0.6);
+    }
+    .frame img { display: block; width: 100%; height: auto; }
+
+    .info { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; padding: 12px 0 56px; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 16px; padding: 20px; }
+    .card h2, .card h3 { margin: 0 0 8px; font-size: 18px; }
+    .card p { margin: 0; color: var(--muted); font-size: 14.5px; }
+
+    .dl {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px;
+      background: var(--panel); border: 1px solid var(--border); border-radius: 16px; padding: 24px;
+      margin-bottom: 48px;
+    }
+    footer { border-top: 1px solid var(--border); padding: 24px 0 36px; color: var(--muted); font-size: 13.5px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="container nav">
+      <a class="brand" href="#">athead</a>
+      <nav class="nav-links">
+        <a href="#shots">Скрины</a>
+        <a href="#about">О проекте</a>
+        <a href="#download">Скачать</a>
+      </nav>
+      <button class="btn btn-primary" type="button" data-dl>Скачать</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <h1>athead</h1>
+      <p>
+        Клиент Яндекс Музыки на базе <strong>Electron</strong>, который работает через API-ключ / токен аккаунта.
+        Навайбкодил с <strong>DeepSeek</strong>, потому что было скучно ночью.
+      </p>
+      <div class="hero-actions">
+        <button class="btn btn-primary" type="button" data-dl>Скачать athead</button>
+        <a class="btn btn-ghost" href="#shots">К скриншотам</a>
+      </div>
+    </section>
+
+    <section class="gallery" id="shots">
+      <div class="tabs" role="tablist">
+        <button class="tab active" data-src="C:\Users\danya\OneDrive\Pictures\Screenshots\Снимок экрана 2026-12-26 001000.png" data-alt="Плеер ARISTOCRAT">Плеер</button>
+        <button class="tab" data-src="C:\Users\danya\OneDrive\Pictures\Screenshots\Снимок экрана 2026-12-26 001007.png" data-alt="Главная и чарт недели">Главная</button>
+        <button class="tab" data-src="C:\Users\danya\OneDrive\Pictures\Screenshots\Снимок экрана 2026-12-26 001013.png" data-alt="Поиск">Поиск</button>
+        <button class="tab" data-src="C:\Users\danya\OneDrive\Pictures\Screenshots\Снимок экрана 2026-12-26 001020.png" data-alt="Мне нравится">Мне нравится</button>
+        <button class="tab" data-src="C:\Users\danya\OneDrive\Pictures\Screenshots\Снимок экрана 2026-12-26 001025.png" data-alt="Мои плейлисты">Плейлисты</button>
+        <button class="tab" data-src="C:\Users\danya\OneDrive\Pictures\Screenshots\Снимок экрана 2026-12-26 001032.png" data-alt="Настройки и токен">Настройки</button>
+        <button class="tab" data-src="C:\Users\danya\OneDrive\Pictures\Screenshots\Снимок экрана 2026-12-26 001054.png" data-alt="Очередь треков">Очередь</button>
+      </div>
+      <div class="frame">
+        <img id="shot-img" src="C:\Users\danya\OneDrive\Pictures\Screenshots\Снимок экрана 2026-12-26 001000.png" alt="Плеер ARISTOCRAT" />
+      </div>
+    </section>
+
+    <section class="info" id="about">
+      <div class="card">
+        <h3>Electron</h3>
+        <p>Десктопная оболочка с кастомным окном, хоткеями и очередью.</p>
+      </div>
+      <div class="card">
+        <h3>API Яндекс Музыки</h3>
+        <p>Работает через токен аккаунта: подтягивает лайки, чарт, поиск и 24+ плейлиста.</p>
+      </div>
+      <div class="card">
+        <h3>Ночной вайбкодинг</h3>
+        <p>Собран с DeepSeek за одну ночь от скуки. Неофициальный клиент.</p>
+      </div>
+    </section>
+
+    <section class="dl" id="download">
+      <div>
+        <h2 style="margin:0 0 4px;">Скачать athead</h2>
+        <p style="margin:0;color:var(--muted);">Положи скрины рядом с <code>index.html</code> в репо (или замени пути в <code>data-src</code> на raw-ссылки GitHub).</p>
+      </div>
+      <button class="btn btn-primary" type="button" data-dl>Загрузить сборку</button>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container">athead · Electron · API ключ Яндекс Музыки · DeepSeek vibe-code</div>
+  </footer>
+
+  <script>
+    const RELEASE_URL = "https://github.com/05ArAchI24/athead/releases/tag/release";
+    const img = document.getElementById("shot-img");
+    const tabs = document.querySelectorAll(".tab");
+    tabs.forEach((tab) => {
+      tab.addEventListener("click", () => {
+        tabs.forEach((t) => t.classList.toggle("active", t === tab));
+        img.src = tab.dataset.src;
+        img.alt = tab.dataset.alt;
+      });
+    });
+
+    const status = document.getElementById("dl-status");
+    document.querySelectorAll("[data-dl]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (RELEASE_URL) {
+          window.open(RELEASE_URL, "_blank", "noopener,noreferrer");
+        } else {
+          status.textContent = "https://github.com/05ArAchI24/athead/releases/tag/release";
+        }
+      });
+    });
+  </script>
+</body>
+</html>
