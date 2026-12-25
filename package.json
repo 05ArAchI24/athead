@@ -1,0 +1,19 @@
+{
+  "name": "athead",
+  "productName": "athead",
+  "version": "1.0.0",
+  "description": "athead — тихий минималистичный плеер для Яндекс Музыки",
+  "main": "electron/main.cjs",
+  "author": "athead",
+  "license": "MIT",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "pack": "node scripts/pack.cjs"
+  },
+  "devDependencies": {
+    "@electron/packager": "^20.0.0",
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0"
+  }
+}
