@@ -1,0 +1,1107 @@
+'use strict';
+
+/**
+ * Тонкий клиент неофициального API Яндекс Музыки.
+ * Все сетевые запросы идут через Chromium-стек Electron (net.fetch),
+ * чтобы не упираться в антибот-защиту и CORS.
+ */
+
+const crypto = require('node:crypto');
+const { net } = require('electron');
+
+const API_BASE = 'https://api.music.yandex.net';
+const DESKTOP_CLIENT = 'YandexMusicDesktopAppWindows/5.95.0';
+const USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 YaBrowser/25.6.0.0 Safari/537.36';
+const SIGN_KEY_DESKTOP = 'kzqU4XhfCaY6B6JTHODeq5';
+const SIGN_KEY_DEFAULT = 'p93jhgh689SBReK6ghtw62';
+const SIGN_SALT = 'XGRlBW9FXlekgbPrRHuSiA';
+const CODECS = ['flac', 'flac-mp4', 'aac-mp4', 'he-aac-mp4', 'aac', 'he-aac', 'mp3'];
+
+class YmError extends Error {
+  constructor(code, message, status = 0) {
+    super(message);
+    this.name = 'YmError';
+    this.code = code;
+    this.status = status;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/*  HTTP                                                               */
+/* ------------------------------------------------------------------ */
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await net.fetch(url, { ...options, signal: controller.signal });
+  } catch (err) {
+    if (err && (err.name === 'AbortError' || err.code === 'ABORT_ERR' || /ERR_TIMED_OUT|ERR_CONNECTION_TIMED_OUT/.test(String(err.message)))) {
+      throw new YmError('TIMEOUT', 'Яндекс Музыка отвечает слишком долго. Попробуйте ещё раз.');
+    }
+    throw new YmError('NETWORK', 'Нет соединения с Яндекс Музыкой. Проверьте интернет.');
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function mapHttpError(status, body) {
+  let apiMessage = '';
+  try {
+    const parsed = typeof body === 'string' ? JSON.parse(body) : body;
+    apiMessage = parsed?.errorDescription || parsed?.message || parsed?.error || '';
+    if (typeof apiMessage === 'object') apiMessage = apiMessage.message || '';
+  } catch {
+    /* тело не JSON — например, HTML-заглушка */
+  }
+  if (status === 401) {
+    return new YmError('AUTH_EXPIRED', 'Токен истёк или недействителен. Обновите access token в настройках.', status);
+  }
+  if (status === 403) {
+    return new YmError('FORBIDDEN', 'Яндекс Музыка отклонила запрос. Возможно, для трека нужна подписка Плюс или он недоступен в вашем регионе.', status);
+  }
+  if (status === 404) {
+    return new YmError('NOT_FOUND', 'Ничего не найдено: возможно, трек или подборка удалены.', status);
+  }
+  if (status === 400) {
+    return new YmError('BAD_REQUEST', apiMessage ? `Некорректный запрос: ${apiMessage}` : 'Некорректный запрос к API.', status);
+  }
+  if (status === 429) {
+    return new YmError('RATE_LIMIT', 'Слишком много запросов. Подождите немного и повторите.', status);
+  }
+  return new YmError('API_ERROR', `Сервис ответил ошибкой ${status}${apiMessage ? `: ${apiMessage}` : ''}.`, status);
+}
+
+async function request(token, endpoint, options = {}) {
+  const { method = 'GET', query, form, jsonBody, auth = false, timeout = 15000, headers = {} } = options;
+  const url = new URL(endpoint.startsWith('http') ? endpoint : API_BASE + endpoint);
+  if (query) {
+    for (const [key, value] of Object.entries(query)) {
+      if (value !== undefined && value !== null && value !== '') url.searchParams.set(key, String(value));
+    }
+  }
+  const reqHeaders = {
+    'User-Agent': USER_AGENT,
+    'X-Yandex-Music-Client': DESKTOP_CLIENT,
+    'Accept-Language': 'ru',
+    Accept: 'application/json',
+    ...headers,
+  };
+  if (auth) {
+    if (!token) throw new YmError('AUTH_REQUIRED', 'Подключите Яндекс Музыку, чтобы продолжить.');
+    reqHeaders.Authorization = `OAuth ${token}`;
+  }
+  const init = { method, headers: reqHeaders };
+  if (form) {
+    reqHeaders['Content-Type'] = 'application/x-www-form-urlencoded';
+    init.body = new URLSearchParams(form).toString();
+  } else if (jsonBody !== undefined) {
+    reqHeaders['Content-Type'] = 'application/json';
+    init.body = JSON.stringify(jsonBody);
+  }
+  const res = await fetchWithTimeout(url.toString(), init, timeout);
+  const text = await res.text();
+  if (!res.ok) throw mapHttpError(res.status, text);
+  if (!text) return null;
+  let json;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    throw new YmError('BAD_RESPONSE', 'Сервис вернул неожиданный ответ. Попробуйте ещё раз.');
+  }
+  return json && Object.prototype.hasOwnProperty.call(json, 'result') ? json.result : json;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Нормализация данных                                                */
+/* ------------------------------------------------------------------ */
+
+function coverUrl(uri, size = 400) {
+  if (!uri) return '';
+  let value = String(uri).trim();
+  if (!value) return '';
+  if (value.startsWith('//')) value = 'https:' + value;
+  if (!/^https?:\/\//i.test(value)) value = 'https://' + value;
+  return value.replace('%%', `${size}x${size}`);
+}
+
+function artistNames(list) {
+  if (!Array.isArray(list)) return '';
+  return list.map((a) => a && a.name).filter(Boolean).join(', ');
+}
+
+function normalizeArtists(list) {
+  if (!Array.isArray(list)) return [];
+  return list
+    .filter((a) => a && a.name)
+    .map((a) => ({ id: a.id != null ? String(a.id) : '', name: String(a.name) }));
+}
+
+function normalizeTrack(raw, fallback = {}) {
+  if (!raw || typeof raw !== 'object' || !raw.title) return null;
+  const album = Array.isArray(raw.albums) && raw.albums[0] ? raw.albums[0] : null;
+  const coverUri = raw.coverUri || (album && album.coverUri) || raw.ogImage || fallback.coverUri || '';
+  const artists = normalizeArtists(raw.artists);
+  const fallbackArtist = fallback.artistName || '';
+  const names = artists.length ? artists.map((a) => a.name).join(', ') : fallbackArtist || 'Неизвестный исполнитель';
+  const id = raw.id != null ? raw.id : raw.realId;
+  if (id == null) return null;
+  return {
+    id: String(id),
+    albumId: album && album.id != null ? String(album.id) : fallback.albumId != null ? String(fallback.albumId) : null,
+    title: String(raw.title),
+    artists,
+    artistNames: names,
+    album: album?.title || fallback.albumTitle || '',
+    cover: coverUrl(coverUri, 400),
+    coverLarge: coverUrl(coverUri, 800),
+    durationMs: Number(raw.durationMs) || 0,
+    explicit:
+      raw.explicit === true ||
+      raw.contentWarning === 'explicit' ||
+      raw.contentWarning === 'explicit-lyrics' ||
+      raw.contentWarning === 'explicit-cover',
+    available: raw.available !== false,
+    previewDurationMs: Number(raw.previewDurationMs) || 0,
+  };
+}
+
+function normalizeAlbum(raw) {
+  if (!raw || raw.id == null) return null;
+  return {
+    id: String(raw.id),
+    type: 'album',
+    title: raw.title || 'Без названия',
+    subtitle: artistNames(raw.artists) || 'Альбом',
+    artists: normalizeArtists(raw.artists),
+    cover: coverUrl(raw.coverUri || raw.cover?.uri || raw.ogImage, 600),
+    year: raw.year || null,
+    trackCount: raw.trackCount || raw.track_count || 0,
+  };
+}
+
+function normalizePlaylist(raw, fallbackUid) {
+  if (!raw || raw.kind == null) return null;
+  const ownerUid = raw.owner?.uid ?? raw.uid ?? fallbackUid;
+  const coverUri = raw.cover?.uri || raw.ogImage || raw.coverUri || '';
+  return {
+    id: `${ownerUid}:${raw.kind}`,
+    uid: String(ownerUid),
+    kind: String(raw.kind),
+    type: 'playlist',
+    title: raw.title || 'Плейлист',
+    subtitle: raw.owner?.name || 'Плейлист',
+    ownerName: raw.owner?.name || '',
+    cover: coverUrl(coverUri, 600),
+    trackCount: raw.trackCount || raw.track_count || 0,
+    description: raw.description || '',
+  };
+}
+
+function normalizeArtist(raw) {
+  if (!raw || raw.id == null) return null;
+  return {
+    id: String(raw.id),
+    type: 'artist',
+    name: raw.name || 'Исполнитель',
+    cover: coverUrl(raw.cover?.uri || raw.ogImage || '', 400),
+  };
+}
+
+function normalizeStatus(result) {
+  const account = result?.account || {};
+  const plus = result?.plus || {};
+  const fullName = account.displayName || account.fullName || account.login || 'Слушатель';
+  return {
+    uid: account.uid != null ? String(account.uid) : '',
+    login: account.login || '',
+    name: fullName,
+    firstName: String(fullName).split(/\s+/)[0] || fullName,
+    avatar: account.avatarId ? `https://avatars.yandex.net/get-yapic/${account.avatarId}/islands-200` : '',
+    hasPlus: Boolean(plus.hasPlus ?? result?.hasPlus ?? account.hasPlus ?? false),
+    plusTier: plus.tier || (plus.hasPlus ? 'plus' : ''),
+    email: account.email || '',
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/*  Публичные методы                                                   */
+/* ------------------------------------------------------------------ */
+
+async function accountStatus(token) {
+  const result = await request(token, '/account/status', { auth: true });
+  return normalizeStatus(result);
+}
+
+async function getChart(token) {
+  const result = await request(token, '/landing3/chart', {});
+  const chart = result?.chart || {};
+  const rawTracks = Array.isArray(chart.tracks) ? chart.tracks : [];
+  const tracks = rawTracks
+    .map((entry, index) => {
+      const raw = entry?.track || entry;
+      const track = normalizeTrack(raw, { coverUri: chart.cover?.uri });
+      if (!track) return null;
+      return {
+        ...track,
+        rank: entry?.chart?.position ?? index + 1,
+        progress: entry?.chart?.progress || null,
+        shift: entry?.chart?.shift ?? null,
+      };
+    })
+    .filter(Boolean);
+  return {
+    type: 'chart',
+    id: 'chart',
+    title: result?.title || 'Чарт недели',
+    description: result?.chartDescription || '',
+    subtitle: 'Яндекс Музыка',
+    cover: coverUrl(chart.cover?.uri, 800) || tracks[0]?.coverLarge || '',
+    durationMs: chart.durationMs || tracks.reduce((sum, t) => sum + t.durationMs, 0),
+    trackCount: tracks.length,
+    tracks,
+  };
+}
+
+async function getNewReleases(token) {
+  const result = await request(token, '/landing3/new-releases', {});
+  const list = Array.isArray(result?.newReleases) ? result.newReleases : [];
+  const ids = list
+    .slice(0, 12)
+    .map((item) => (item && typeof item === 'object' ? item.id : item))
+    .filter((id) => id != null);
+  if (!ids.length) return [];
+  const albums = await request(token, '/albums', {
+    method: 'POST',
+    form: { 'album-ids': ids.join(',') },
+  });
+  if (!Array.isArray(albums)) return [];
+  return albums.map(normalizeAlbum).filter(Boolean);
+}
+
+async function getNewPlaylists(token) {
+  const result = await request(token, '/landing3/new-playlists', {});
+  const list = Array.isArray(result?.newPlaylists) ? result.newPlaylists : [];
+  const ids = list
+    .slice(0, 12)
+    .map((item) => (item && typeof item === 'object' && item.kind != null ? `${item.uid}:${item.kind}` : null))
+    .filter(Boolean);
+  if (!ids.length) return [];
+  const playlists = await request(token, '/playlists/list', {
+    method: 'POST',
+    form: { 'playlist-ids': ids.join(',') },
+  });
+  if (!Array.isArray(playlists)) return [];
+  return playlists.map((p) => normalizePlaylist(p)).filter(Boolean);
+}
+
+let homeCache = { at: 0, data: null };
+let chartCache = { at: 0, data: null };
+
+async function getChartCached(token, force = false) {
+  if (force) chartCache = { at: 0, data: null };
+  if (chartCache.data && Date.now() - chartCache.at < 5 * 60 * 1000) return chartCache.data;
+  const data = await getChart(token);
+  chartCache = { at: Date.now(), data };
+  return data;
+}
+
+async function getHome(token, force = false) {
+  if (force) {
+    homeCache = { at: 0, data: null };
+    chartCache = { at: 0, data: null };
+  }
+  if (homeCache.data && Date.now() - homeCache.at < 5 * 60 * 1000) return homeCache.data;
+  const tasks = [
+    getChartCached(token).then((chart) => ({ key: 'chart', value: chart })),
+    getNewReleases(token).then((albums) => ({ key: 'albums', value: albums })),
+    getNewPlaylists(token).then((playlists) => ({ key: 'playlists', value: playlists })),
+  ];
+  const settled = await Promise.allSettled(tasks);
+  const data = { chart: null, albums: [], playlists: [] };
+  let firstError = null;
+  for (const item of settled) {
+    if (item.status === 'fulfilled') data[item.value.key] = item.value.value;
+    else if (!firstError) firstError = item.reason;
+  }
+  if (!data.chart && !data.albums.length && !data.playlists.length) {
+    throw firstError || new YmError('API_ERROR', 'Не удалось загрузить главную страницу.');
+  }
+  homeCache = { at: Date.now(), data };
+  return data;
+}
+
+async function search(token, { query, page = 0 } = {}) {
+  const text = String(query || '').trim();
+  const empty = { query: text, page, tracks: [], albums: [], playlists: [], artists: [], total: 0 };
+  if (!text) return empty;
+  const result = await request(token, '/search', {
+    query: { text, type: 'all', page, nocorrect: 'false', 'playlist-in-best': 'true' },
+  });
+  const tracks = (result?.tracks?.results || []).map((t) => normalizeTrack(t)).filter(Boolean);
+  const albums = (result?.albums?.results || []).map((a) => normalizeAlbum(a)).filter(Boolean);
+  const playlists = (result?.playlists?.results || []).map((p) => normalizePlaylist(p)).filter(Boolean);
+  const artists = (result?.artists?.results || []).map((a) => normalizeArtist(a)).filter(Boolean);
+  return { query: text, page, tracks, albums, playlists, artists, total: Number(result?.tracks?.total) || tracks.length };
+}
+
+async function getAlbum(token, id) {
+  if (id == null || id === '') throw new YmError('BAD_REQUEST', 'Не указан альбом.');
+  const a = await request(token, `/albums/${encodeURIComponent(id)}/with-tracks`, {});
+  const coverUri = a?.coverUri || a?.cover?.uri || a?.ogImage || '';
+  const tracks = [];
+  const volumes = Array.isArray(a?.volumes) ? a.volumes : [];
+  for (const volume of volumes) {
+    if (!Array.isArray(volume)) continue;
+    for (const raw of volume) {
+      const track = normalizeTrack(raw, { coverUri, albumTitle: a?.title, albumId: a?.id });
+      if (track) {
+        if (!track.albumId) track.albumId = String(a.id);
+        tracks.push(track);
+      }
+    }
+  }
+  const artists = normalizeArtists(a?.artists);
+  return {
+    type: 'album',
+    id: String(a.id),
+    title: a.title || 'Альбом',
+    subtitle: artists.map((x) => x.name).join(', ') || 'Альбом',
+    artists,
+    cover: coverUrl(coverUri, 600),
+    coverLarge: coverUrl(coverUri, 1000),
+    description: '',
+    genre: a.genre || '',
+    year: a.year || null,
+    releaseDate: a.releaseDate || '',
+    durationMs: tracks.reduce((sum, t) => sum + t.durationMs, 0),
+    trackCount: tracks.length,
+    tracks,
+  };
+}
+
+async function getPlaylist(token, { uid, kind }) {
+  if (uid == null || kind == null) throw new YmError('BAD_REQUEST', 'Не указан плейлист.');
+  const p = await request(token, `/users/${encodeURIComponent(uid)}/playlists/${encodeURIComponent(kind)}`, {});
+  const coverUri = p?.cover?.uri || p?.ogImage || p?.coverUri || '';
+  const tracks = [];
+  const entries = Array.isArray(p?.tracks) ? p.tracks : [];
+  for (const entry of entries) {
+    const raw = entry?.track || entry;
+    const track = normalizeTrack(raw, { coverUri });
+    if (track) tracks.push(track);
+  }
+  return {
+    type: 'playlist',
+    id: `${uid}:${kind}`,
+    uid: String(uid),
+    kind: String(kind),
+    title: p?.title || 'Плейлист',
+    subtitle: p?.owner?.name || 'Плейлист',
+    ownerName: p?.owner?.name || '',
+    cover: coverUrl(coverUri, 600),
+    coverLarge: coverUrl(coverUri, 1000),
+    description: p?.description || '',
+    durationMs: p?.durationMs || tracks.reduce((sum, t) => sum + t.durationMs, 0),
+    trackCount: tracks.length,
+    tracks,
+  };
+}
+
+async function getUserPlaylists(token, uid) {
+  const result = await request(token, `/users/${encodeURIComponent(uid)}/playlists/list`, { auth: true });
+  const list = Array.isArray(result) ? result : [];
+  return list
+    .map((p) => normalizePlaylist(p, uid))
+    .filter(Boolean)
+    .map((p) => ({ ...p, subtitle: p.trackCount ? `${p.trackCount} ${plural(p.trackCount, 'трек', 'трека', 'треков')}` : 'Плейлист' }));
+}
+
+const TRACKS_BULK_SIZE = 100;
+
+function rawTrackId(raw) {
+  if (!raw || typeof raw !== 'object') return '';
+  if (raw.id != null) return String(raw.id);
+  if (raw.realId != null) return String(raw.realId);
+  return '';
+}
+
+/**
+ * Загружает полные объекты треков по id. Библиотека лайков хранит только
+ * короткие записи { id, albumId, timestamp }, поэтому треки нужно «дозаполнить».
+ */
+async function fetchTracksByIds(token, ids) {
+  const unique = [...new Set(ids.map(String).filter(Boolean))];
+  const map = new Map();
+  if (!unique.length) return map;
+
+  const fatal = (err) => err && ['AUTH_EXPIRED', 'AUTH_REQUIRED', 'TIMEOUT', 'NETWORK'].includes(err.code);
+
+  for (let i = 0; i < unique.length; i += TRACKS_BULK_SIZE) {
+    const chunk = unique.slice(i, i + TRACKS_BULK_SIZE);
+    try {
+      const list = await request(token, '/tracks', {
+        method: 'POST',
+        auth: true,
+        form: { 'track-ids': chunk.join(',') },
+      });
+      if (Array.isArray(list)) {
+        for (const raw of list) {
+          const id = rawTrackId(raw);
+          if (id) map.set(id, raw);
+        }
+      }
+    } catch (err) {
+      if (fatal(err)) throw err;
+      // Если пакетный запрос не прошёл, ниже попробуем получить треки по одному.
+    }
+  }
+
+  const missing = unique.filter((id) => !map.has(id));
+  if (missing.length) {
+    const queue = missing.slice();
+    const worker = async () => {
+      while (queue.length) {
+        const id = queue.shift();
+        try {
+          const res = await request(token, `/tracks/${encodeURIComponent(id)}`, { auth: true });
+          const raw = Array.isArray(res) ? res[0] : res;
+          if (raw && rawTrackId(raw)) map.set(id, raw);
+        } catch (err) {
+          if (fatal(err)) throw err;
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, queue.length) }, worker));
+  }
+
+  return map;
+}
+
+async function getLikes(token, uid) {
+  const result = await request(token, `/users/${encodeURIComponent(uid)}/likes/tracks`, {
+    auth: true,
+    query: { 'if-modified-since-revision': 0 },
+  });
+  const entries = Array.isArray(result?.library?.tracks)
+    ? result.library.tracks
+    : Array.isArray(result?.tracks)
+      ? result.tracks
+      : [];
+
+  const ids = [];
+  const fallbackById = new Map();
+  for (const entry of entries) {
+    const id = rawTrackId(entry?.track || entry);
+    if (!id) continue;
+    ids.push(id);
+    const albumId = entry?.albumId ?? entry?.track?.albumId;
+    if (albumId != null) fallbackById.set(id, { albumId: String(albumId) });
+  }
+
+  const fullById = await fetchTracksByIds(token, ids);
+  const tracks = [];
+  const seen = new Set();
+  for (const id of ids) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const raw = fullById.get(id);
+    if (!raw) continue;
+    const track = normalizeTrack(raw, fallbackById.get(id) || {});
+    if (track) tracks.push(track);
+  }
+  return { tracks, ids: tracks.map((t) => t.id) };
+}
+
+async function toggleLike(token, uid, { trackId, like }) {
+  if (trackId == null || trackId === '') throw new YmError('BAD_REQUEST', 'Не указан трек.');
+  const action = like ? 'add-multiple' : 'remove';
+  await request(token, `/users/${encodeURIComponent(uid)}/likes/tracks/${action}`, {
+    method: 'POST',
+    auth: true,
+    form: { 'track-ids': String(trackId) },
+  });
+  return { trackId: String(trackId), liked: Boolean(like) };
+}
+
+/* ------------------------------------------------------------------ */
+/*  Исполнители                                                        */
+/* ------------------------------------------------------------------ */
+
+const GENRE_LABELS = {
+  rusrap: 'Русский рэп',
+  rap: 'Рэп',
+  hiphop: 'Хип-хоп',
+  pop: 'Поп',
+  rock: 'Рок',
+  rusrock: 'Русский рок',
+  alternative: 'Альтернатива',
+  indie: 'Инди',
+  electronic: 'Электроника',
+  dance: 'Танцевальная',
+  house: 'Хаус',
+  techno: 'Техно',
+  trance: 'Транс',
+  dubstep: 'Дабстеп',
+  dnb: 'Drum & Bass',
+  metal: 'Метал',
+  heavymetal: 'Хэви-метал',
+  hardrock: 'Хард-рок',
+  punk: 'Панк',
+  postrock: 'Пост-рок',
+  jazz: 'Джаз',
+  blues: 'Блюз',
+  classical: 'Классика',
+  rnb: 'R&B',
+  soul: 'Соул',
+  funk: 'Фанк',
+  reggae: 'Регги',
+  reggaeton: 'Реггетон',
+  shanson: 'Шансон',
+  chanson: 'Шансон',
+  estrada: 'Эстрада',
+  folk: 'Фолк',
+  singer: 'Авторская песня',
+  romans: 'Романсы',
+  soundtrack: 'Саундтреки',
+  instrumental: 'Инструментальная',
+  ambient: 'Эмбиент',
+  'lo-fi': 'Lo-Fi',
+  trip: 'Трип-хоп',
+  idm: 'IDM',
+  psychedelic: 'Психоделика',
+  progressive: 'Прогрессив',
+  russian: 'Русская',
+  foreign: 'Зарубежная',
+  kids: 'Детская',
+  relaxation: 'Релакс',
+  anime: 'Аниме',
+  indian: 'Индийская',
+  kpop: 'K-Pop',
+  jpop: 'J-Pop',
+};
+
+function genreLabel(tag) {
+  const key = String(tag || '').toLowerCase();
+  return GENRE_LABELS[key] || tag;
+}
+
+function artistAlbumCard(raw) {
+  const album = normalizeAlbum(raw);
+  if (!album) return null;
+  const year = raw.year || (raw.releaseDate ? String(raw.releaseDate).slice(0, 4) : null);
+  const kind = raw.type === 'single' ? 'Сингл' : raw.type === 'compilation' ? 'Сборник' : raw.type === 'ep' ? 'EP' : 'Альбом';
+  const bits = [];
+  if (year) bits.push(String(year));
+  bits.push(kind);
+  if (album.trackCount) bits.push(`${album.trackCount} ${plural(album.trackCount, 'трек', 'трека', 'треков')}`);
+  return { ...album, year, subtitle: bits.join(' · ') };
+}
+
+async function getArtist(token, id) {
+  if (id == null || id === '') throw new YmError('BAD_REQUEST', 'Не указан исполнитель.');
+  const aid = encodeURIComponent(id);
+  const [briefRes, directRes] = await Promise.allSettled([
+    request(token, `/artists/${aid}/brief-info`, { auth: true, timeout: 15000 }),
+    request(token, `/artists/${aid}/direct-albums`, { auth: true, timeout: 15000 }),
+  ]);
+  if (briefRes.status === 'rejected' && directRes.status === 'rejected') {
+    throw briefRes.reason || directRes.reason;
+  }
+  const brief = (briefRes.status === 'fulfilled' && briefRes.value) || {};
+  let rawArtist = brief.artist || null;
+  if (!rawArtist) {
+    const main = await request(token, `/artists/${aid}`, { auth: true, timeout: 15000 });
+    rawArtist = main?.artist || main || {};
+    if (!Array.isArray(brief.popularTracks) && Array.isArray(main?.popularTracks)) brief.popularTracks = main.popularTracks;
+    if (!Array.isArray(brief.similarArtists) && Array.isArray(main?.similarArtists)) brief.similarArtists = main.similarArtists;
+    if (!Array.isArray(brief.albums) && Array.isArray(main?.albums)) brief.albums = main.albums;
+    if (!Array.isArray(brief.alsoAlbums) && Array.isArray(main?.alsoAlbums)) brief.alsoAlbums = main.alsoAlbums;
+  }
+
+  const coverUri = rawArtist.cover?.uri || rawArtist.ogImage || '';
+  const genres = [];
+  for (const g of Array.isArray(rawArtist.genres) ? rawArtist.genres : []) {
+    const label = genreLabel(g);
+    if (label && !genres.includes(label)) genres.push(label);
+  }
+
+  const descriptionRaw = rawArtist.description?.text || rawArtist.description || '';
+  const description = String(descriptionRaw).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+
+  const stats = brief.stats || {};
+  const countsRaw = rawArtist.counts || {};
+  const directAlbums = directRes.status === 'fulfilled' ? directRes.value?.albums : null;
+  const albumSource = Array.isArray(directAlbums) && directAlbums.length
+    ? directAlbums
+    : Array.isArray(brief.albums) && brief.albums.length
+      ? brief.albums
+      : Array.isArray(brief.alsoAlbums)
+        ? brief.alsoAlbums
+        : [];
+  const albums = albumSource.map(artistAlbumCard).filter(Boolean);
+
+  const popularTracks = (Array.isArray(brief.popularTracks) ? brief.popularTracks : [])
+    .map((raw) => normalizeTrack(raw))
+    .filter(Boolean);
+
+  const playlists = (Array.isArray(brief.playlists) ? brief.playlists : [])
+    .map((p) => normalizePlaylist(p, p?.uid))
+    .filter(Boolean)
+    .map((p) => ({ ...p, subtitle: p.trackCount ? `${p.trackCount} ${plural(p.trackCount, 'трек', 'трека', 'треков')}` : 'Плейлист' }));
+
+  const similar = (Array.isArray(brief.similarArtists) ? brief.similarArtists : [])
+    .map((a) => normalizeArtist(a))
+    .filter(Boolean);
+
+  return {
+    id: String(rawArtist.id ?? id),
+    type: 'artist',
+    name: rawArtist.name || 'Исполнитель',
+    cover: coverUrl(coverUri, 600),
+    coverLarge: coverUrl(coverUri, 1000),
+    description,
+    genres,
+    listeners: Number(stats.lastMonthListeners) || 0,
+    listenersDelta: Number(stats.lastMonthListenersDelta) || 0,
+    counts: {
+      tracks: Number(countsRaw.tracks) || 0,
+      albums: Number(countsRaw.directAlbums ?? albums.length) || albums.length,
+    },
+    popularTracks,
+    albums,
+    playlists,
+    similar,
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/*  «Моя волна» (радио-сессии)                                         */
+/* ------------------------------------------------------------------ */
+
+function roundSeconds(value) {
+  return Math.max(0, Math.round((Number(value) || 0) * 10) / 10);
+}
+
+function buildWaveFeedback(input) {
+  if (!input || !input.type) return null;
+  const type = String(input.type);
+  const ts = input.timestamp ? new Date(input.timestamp).toISOString() : new Date().toISOString();
+  const event = { type, timestamp: ts };
+  if (type === 'radioStarted') {
+    if (input.from) event.from = String(input.from);
+  } else if (type === 'trackFinished') {
+    if (!input.trackId) return null;
+    event.trackId = String(input.trackId);
+    event.totalPlayedSeconds = roundSeconds(input.playedSeconds);
+    if (input.trackLengthSeconds != null) event.trackLengthSeconds = roundSeconds(input.trackLengthSeconds);
+  } else if (type === 'skip') {
+    if (!input.trackId) return null;
+    event.trackId = String(input.trackId);
+    event.totalPlayedSeconds = roundSeconds(input.playedSeconds);
+  } else if (['trackStarted', 'like', 'unlike', 'dislike', 'undislike'].includes(type)) {
+    if (!input.trackId) return null;
+    event.trackId = String(input.trackId);
+  } else {
+    return null;
+  }
+  const out = { event };
+  if (input.batchId) out.batchId = String(input.batchId);
+  return out;
+}
+
+const WAVE_FATAL = new Set(['AUTH_EXPIRED', 'AUTH_REQUIRED', 'TIMEOUT', 'NETWORK']);
+
+async function normalizeRotorSequence(token, sequence, extra) {
+  const rawItems = (Array.isArray(sequence) ? sequence : []).filter((item) => item && item.type === 'track' && item.track);
+  const missing = rawItems.map((item) => rawTrackId(item.track)).filter((id) => {
+    if (!id) return false;
+    const item = rawItems.find((x) => rawTrackId(x.track) === id);
+    return item && !normalizeTrack(item.track);
+  });
+  let fallback = new Map();
+  if (missing.length) {
+    try {
+      fallback = await fetchTracksByIds(token, missing);
+    } catch (err) {
+      if (WAVE_FATAL.has(err?.code)) throw err;
+    }
+  }
+  const out = [];
+  const seen = new Set();
+  for (const item of rawItems) {
+    const raw = item.track;
+    const id = rawTrackId(raw);
+    if (id && seen.has(id)) continue;
+    let track = normalizeTrack(raw);
+    if (!track && id && fallback.has(id)) track = normalizeTrack(fallback.get(id));
+    if (!track) continue;
+    if (id) seen.add(id);
+    out.push({ ...track, ...extra });
+  }
+  return out;
+}
+
+async function waveStart(token, payload = {}) {
+  const seedInput = payload && payload.seed;
+  const seeds = (Array.isArray(seedInput) ? seedInput : seedInput ? [seedInput] : ['user:onyourwave'])
+    .map((s) => String(s || '').trim())
+    .filter(Boolean);
+  if (!seeds.length) seeds.push('user:onyourwave');
+  const result = await request(token, '/rotor/session/new', {
+    method: 'POST',
+    auth: true,
+    timeout: 20000,
+    jsonBody: { seeds, includeTracksInResponse: true, interactive: true },
+  });
+  const sessionId = result?.radioSessionId;
+  const batchId = result?.batchId || '';
+  if (!sessionId) throw new YmError('BAD_RESPONSE', 'Не удалось запустить волну. Попробуйте ещё раз.');
+  const tracks = await normalizeRotorSequence(token, result?.sequence, { waveSessionId: sessionId, waveBatchId: batchId });
+  if (!tracks.length) throw new YmError('UNAVAILABLE', 'Волна не вернула ни одного трека. Попробуйте ещё раз.');
+  return { sessionId, batchId, tracks, terminated: Boolean(result?.terminated) };
+}
+
+async function waveNext(token, payload = {}) {
+  const sessionId = payload && payload.sessionId;
+  if (!sessionId) throw new YmError('BAD_REQUEST', 'Сессия волны не запущена.');
+  const queue = Array.isArray(payload.queue) ? payload.queue.map(String) : [];
+  const body = { queue };
+  if (Array.isArray(payload.feedbacks) && payload.feedbacks.length) {
+    const feedbacks = payload.feedbacks.map(buildWaveFeedback).filter(Boolean);
+    if (feedbacks.length) body.feedbacks = feedbacks;
+  }
+  const result = await request(token, `/rotor/session/${encodeURIComponent(sessionId)}/tracks`, {
+    method: 'POST',
+    auth: true,
+    timeout: 20000,
+    jsonBody: body,
+  });
+  const unknownSession = Boolean(result?.unknownSession);
+  const batchId = result?.batchId || '';
+  const tracks = unknownSession
+    ? []
+    : await normalizeRotorSequence(token, result?.sequence, { waveSessionId: sessionId, waveBatchId: batchId });
+  return { sessionId, batchId, tracks, unknownSession, terminated: Boolean(result?.terminated) };
+}
+
+async function waveFeedback(token, payload = {}) {
+  const sessionId = payload && payload.sessionId;
+  if (!sessionId) throw new YmError('BAD_REQUEST', 'Сессия волны не запущена.');
+  const feedback = payload.feedback || {};
+  const built = buildWaveFeedback({ ...feedback, batchId: feedback.batchId || payload.batchId });
+  if (!built) throw new YmError('BAD_REQUEST', 'Некорректное событие волны.');
+  await request(token, `/rotor/session/${encodeURIComponent(sessionId)}/feedback`, {
+    method: 'POST',
+    auth: true,
+    timeout: 12000,
+    jsonBody: built,
+  });
+  return { ok: true };
+}
+
+/* ------------------------------------------------------------------ */
+/*  Текст песни (LRC с таймкодами или обычный текст)                   */
+/* ------------------------------------------------------------------ */
+
+const lyricsCache = new Map(); // trackId -> { data, at, ttl }
+const lyricsPending = new Map();
+const LYRICS_TTL = 6 * 60 * 60 * 1000;
+const LYRICS_MISS_TTL = 10 * 60 * 1000;
+
+function signLyrics(trackId) {
+  const ts = Math.floor(Date.now() / 1000);
+  // Desktop-клиент подписывает запрос текста тем же ключом, что и file-info:
+  // HMAC-SHA256(key, trackId + timestamp) в base64.
+  const sign = crypto.createHmac('sha256', SIGN_KEY_DESKTOP).update(`${trackId}${ts}`).digest('base64');
+  return { ts, sign };
+}
+
+function parseLrc(text) {
+  const source = String(text || '').replace(/\r/g, '');
+  const offsetMatch = source.match(/\[offset:([+-]?\d+)\]/i);
+  const offset = offsetMatch ? Number(offsetMatch[1]) || 0 : 0;
+  const out = [];
+  for (const raw of source.split('\n')) {
+    const line = raw.trim();
+    if (!line) continue;
+    const times = [];
+    let rest = line;
+    let m;
+    while ((m = rest.match(/^\[([^\]]+)\]/))) {
+      const inner = m[1].trim();
+      const tm = inner.match(/^(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?$/);
+      if (tm) {
+        const frac = tm[3] ? Number(`0.${tm[3]}`) * 1000 : 0;
+        times.push(Math.round((Number(tm[1]) * 60 + Number(tm[2])) * 1000 + frac));
+      }
+      rest = rest.slice(m[0].length).trimStart();
+    }
+    if (!times.length) continue; // служебные теги [ar:], [ti:], [offset:] и т.п.
+    const content = rest
+      .replace(/<\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?>/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!content) continue; // пустые строки = инструментальные паузы, пропускаем
+    for (const t of times) out.push({ timeMs: Math.max(0, t + offset), text: content });
+  }
+  out.sort((a, b) => a.timeMs - b.timeMs);
+  const seen = new Set();
+  return out.filter((l) => {
+    const key = `${l.timeMs}|${l.text}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+function parsePlainLyrics(text) {
+  return String(text || '')
+    .replace(/\r/g, '')
+    .split('\n')
+    .map((line) => line.replace(/\s+/g, ' ').trim())
+    .filter(Boolean)
+    .map((line) => ({ timeMs: null, text: line }));
+}
+
+async function fetchLyricsText(token, trackId, format) {
+  const { ts, sign } = signLyrics(trackId);
+  const result = await request(token, `/tracks/${encodeURIComponent(trackId)}/lyrics`, {
+    auth: true,
+    query: { format, timeStamp: ts, sign },
+    timeout: 15000,
+  });
+  const url = result?.downloadUrl;
+  if (!url || !/^https:\/\//i.test(url)) {
+    throw new YmError('UNAVAILABLE', 'Сервис не вернул текст песни.');
+  }
+  const res = await fetchWithTimeout(url, { headers: { 'User-Agent': USER_AGENT } }, 15000);
+  if (!res.ok) throw new YmError('UNAVAILABLE', 'Не удалось загрузить текст песни.');
+  const text = await res.text();
+  if (!text) return '';
+  return text.length > 600 * 1024 ? text.slice(0, 600 * 1024) : text;
+}
+
+const LYRICS_EMPTY = { available: false, synced: false, lines: [] };
+
+async function loadLyrics(token, trackId) {
+  const trackRes = await request(token, `/tracks/${encodeURIComponent(trackId)}`, { auth: true });
+  const rawTrack = Array.isArray(trackRes) ? trackRes[0] : trackRes;
+  const info = rawTrack?.lyricsInfo || {};
+  const hasSync = info.hasAvailableSyncLyrics === true;
+  const hasText = info.hasAvailableTextLyrics === true;
+  if (!hasSync && !hasText) return { ...LYRICS_EMPTY };
+
+  let format = hasSync ? 'LRC' : 'TEXT';
+  let lines = [];
+  let synced = false;
+
+  const raw = await fetchLyricsText(token, trackId, format);
+  if (format === 'LRC') {
+    lines = parseLrc(raw);
+    synced = lines.length > 0;
+    if (!lines.length && hasText) {
+      format = 'TEXT';
+      lines = parsePlainLyrics(await fetchLyricsText(token, trackId, 'TEXT'));
+      synced = false;
+    } else if (!lines.length) {
+      lines = parsePlainLyrics(raw);
+      synced = false;
+    }
+  } else {
+    lines = parsePlainLyrics(raw);
+    synced = false;
+  }
+  if (!lines.length) return { ...LYRICS_EMPTY };
+  return { available: true, synced, format, lines };
+}
+
+async function getLyrics(token, { id } = {}) {
+  if (!token) throw new YmError('AUTH_REQUIRED', 'Подключите Яндекс Музыку, чтобы смотреть текст песни.');
+  if (id == null || id === '') throw new YmError('BAD_REQUEST', 'Не указан трек.');
+  const trackId = String(id);
+  const cached = lyricsCache.get(trackId);
+  if (cached && Date.now() - cached.at < cached.ttl) return cached.data;
+  if (lyricsPending.has(trackId)) return lyricsPending.get(trackId);
+
+  const job = (async () => {
+    let data;
+    try {
+      data = await loadLyrics(token, trackId);
+    } catch (err) {
+      if (err && (err.code === 'NOT_FOUND' || err.code === 'FORBIDDEN' || err.code === 'UNAVAILABLE')) {
+        data = { ...LYRICS_EMPTY };
+      } else {
+        throw err;
+      }
+    }
+    lyricsCache.set(trackId, {
+      data,
+      at: Date.now(),
+      ttl: data.available ? LYRICS_TTL : LYRICS_MISS_TTL,
+    });
+    if (lyricsCache.size > 200) lyricsCache.delete(lyricsCache.keys().next().value);
+    return data;
+  })();
+  lyricsPending.set(trackId, job);
+  try {
+    return await job;
+  } finally {
+    lyricsPending.delete(trackId);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/*  Получение прямой ссылки на аудио                                   */
+/* ------------------------------------------------------------------ */
+
+const urlCache = new Map(); // key -> { url, preview, at, quality }
+
+function signFileInfo(trackId, quality, codecs, transport, key = SIGN_KEY_DESKTOP) {
+  const ts = Math.floor(Date.now() / 1000);
+  const message = `${ts}${trackId}${quality}${codecs.join('')}${transport}`;
+  const sign = crypto.createHmac('sha256', key).update(message).digest('base64').slice(0, -1);
+  return { ts, sign };
+}
+
+function parseDownloadXml(xml) {
+  const pick = (tag) => {
+    const match = xml.match(new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`));
+    return match ? match[1].trim() : '';
+  };
+  const host = pick('host');
+  const path = pick('path');
+  const ts = pick('ts');
+  const s = pick('s');
+  if (!host || !path || !ts || !s) return null;
+  const sign = crypto.createHash('md5').update(SIGN_SALT + path.slice(1) + s).digest('hex');
+  return `https://${host}/get-mp3/${sign}/${ts}${path}`;
+}
+
+function pickDownloadInfo(list) {
+  if (!Array.isArray(list) || !list.length) return null;
+  const scored = list
+    .filter((item) => item && item.downloadInfoUrl)
+    .map((item) => {
+      const bitrate = Number(item.bitrateInKbps || item.bitrate_in_kbps || 0);
+      const codec = String(item.codec || '').toLowerCase();
+      const preview = Boolean(item.preview);
+      let score = bitrate;
+      if (codec === 'mp3') score += 8;
+      if (preview) score -= 10000;
+      return { ...item, _score: score, _preview: preview };
+    })
+    .sort((a, b) => b._score - a._score);
+  return scored[0] || null;
+}
+
+async function resolveViaDownloadInfo(token, trackId) {
+  const info = await request(token, `/tracks/${encodeURIComponent(trackId)}/download-info`, { auth: true });
+  const best = pickDownloadInfo(info);
+  if (!best) throw new YmError('UNAVAILABLE', 'Для этого трека нет доступного аудио.');
+  const res = await fetchWithTimeout(best.downloadInfoUrl, { headers: { 'User-Agent': USER_AGENT } }, 12000);
+  if (!res.ok) throw new YmError('UNAVAILABLE', 'Не удалось получить ссылку на аудио.');
+  const xml = await res.text();
+  const url = parseDownloadXml(xml);
+  if (!url) throw new YmError('UNAVAILABLE', 'Сервис вернул ссылку неизвестного формата.');
+  return { url, preview: best._preview, quality: best.codec || 'mp3' };
+}
+
+async function resolveViaSignedFileInfo(token, trackId, endpoint = '/get-file-info') {
+  const quality = 'hq';
+  const transport = 'raw';
+  const { ts, sign } = signFileInfo(trackId, quality, CODECS, transport);
+  const result = await request(token, endpoint, {
+    auth: true,
+    query: {
+      ts,
+      trackId,
+      quality,
+      codecs: CODECS.join(','),
+      transports: transport,
+      sign,
+    },
+    headers: { 'X-Yandex-Music-Client': DESKTOP_CLIENT },
+  });
+  const info = result?.download_info || result;
+  const urls = Array.isArray(info?.urls) ? info.urls : [];
+  const url = info?.url || urls[0];
+  if (!url) throw new YmError('UNAVAILABLE', 'Не удалось получить ссылку на аудио.');
+  return { url, preview: false, quality: info?.codec || 'hq' };
+}
+
+async function resolveTrackUrl(token, { id, albumId } = {}) {
+  if (!id) throw new YmError('BAD_REQUEST', 'Не указан трек.');
+  if (!token) throw new YmError('AUTH_REQUIRED', 'Подключите Яндекс Музыку, чтобы слушать треки.');
+  const key = `${id}:${albumId || ''}`;
+  const cached = urlCache.get(key);
+  if (cached && Date.now() - cached.at < 10 * 60 * 1000) {
+    return { url: cached.url, preview: cached.preview, quality: cached.quality, cached: true };
+  }
+
+  const candidates = [];
+  if (albumId) candidates.push(`${id}:${albumId}`);
+  candidates.push(String(id));
+
+  let lastError = null;
+  for (const candidate of candidates) {
+    try {
+      const data = await resolveViaDownloadInfo(token, candidate);
+      urlCache.set(key, { ...data, at: Date.now() });
+      return data;
+    } catch (err) {
+      if (err.code === 'AUTH_EXPIRED' || err.code === 'AUTH_REQUIRED' || err.code === 'TIMEOUT' || err.code === 'NETWORK') throw err;
+      lastError = err;
+    }
+  }
+
+  for (const candidate of candidates) {
+    for (const endpoint of ['/get-file-info', '/resources/v2/file-info']) {
+      try {
+        const data = await resolveViaSignedFileInfo(token, candidate, endpoint);
+        urlCache.set(key, { ...data, at: Date.now() });
+        return data;
+      } catch (err) {
+        if (err.code === 'AUTH_EXPIRED' || err.code === 'AUTH_REQUIRED' || err.code === 'TIMEOUT' || err.code === 'NETWORK') throw err;
+        lastError = err;
+      }
+    }
+  }
+
+  throw lastError || new YmError('UNAVAILABLE', 'Трек сейчас недоступен для прослушивания.');
+}
+
+function invalidateTrackUrl({ id, albumId } = {}) {
+  urlCache.delete(`${id}:${albumId || ''}`);
+}
+
+function plural(n, one, few, many) {
+  const abs = Math.abs(Number(n)) || 0;
+  const mod10 = abs % 10;
+  const mod100 = abs % 100;
+  if (mod10 === 1 && mod100 !== 11) return one;
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return few;
+  return many;
+}
+
+module.exports = {
+  YmError,
+  accountStatus,
+  getHome,
+  search,
+  getAlbum,
+  getPlaylist,
+  getUserPlaylists,
+  getLikes,
+  toggleLike,
+  getArtist,
+  waveStart,
+  waveNext,
+  waveFeedback,
+  resolveTrackUrl,
+  invalidateTrackUrl,
+  getLyrics,
+  getChartCached,
+  coverUrl,
+};
